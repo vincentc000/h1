@@ -89,6 +89,43 @@ static volatile f32 beat_out;
 static f32 scope[SCOPE_N];
 static volatile uint32_t scope_w;
 
+/* Notes held at once are sparse even when pitch has sub-cent resolution. */
+typedef struct NoteSet {
+    Note *notes;
+    int count, capacity;
+} NoteSet;
+#define NOTE_SET(name, cap) \
+    static Note name##_notes[cap]; \
+    static NoteSet name = {name##_notes, 0, cap}
+
+static int note_find(const NoteSet *set, int note)
+{
+    int i;
+    for (i = 0; i < set->count; i++)
+        if (set->notes[i] == note)
+            return i;
+    return -1;
+}
+
+static int note_add(NoteSet *set, int note)
+{
+    if (note_find(set, note) >= 0)
+        return 1;
+    if (set->count == set->capacity)
+        return 0;
+    set->notes[set->count++] = (Note)note;
+    return 1;
+}
+
+static int note_remove(NoteSet *set, int note)
+{
+    int i = note_find(set, note);
+    if (i < 0)
+        return 0;
+    set->notes[i] = set->notes[--set->count];
+    return 1;
+}
+
 /* ---- the queue from the main loop ------------------------------------------------------ */
 static volatile uint32_t evq[64];
 static volatile uint32_t ev_w, ev_r;
@@ -102,11 +139,13 @@ static void post(uint32_t e)
     ev_w = nx;
 }
 void eng_post(int type, int a) { post(((uint32_t)type << 8) | ((uint32_t)a & 255u)); }
-/* bits 16..22 the velocity, bit 23 "it came in over MIDI" */
+/* bits 8..15 the event, 16..22 the velocity, 23 the MIDI source.
+ * The low and high bytes of the note go in bits 0..7 and 24..31. */
 void eng_post_note(int on, int note, int vel, int from_midi)
 {
-    post(((uint32_t)(on ? EV_NOTE_ON : EV_NOTE_OFF) << 8) | ((uint32_t)note & 127u) |
-         ((uint32_t)iclamp(vel, 1, 127) << 16) | (from_midi ? 1u << 23 : 0u));
+    post(((uint32_t)(on ? EV_NOTE_ON : EV_NOTE_OFF) << 8) | (uint8_t)note |
+         ((uint32_t)iclamp(vel, 1, 127) << 16) | (from_midi ? 1u << 23 : 0u) |
+         ((uint32_t)note >> 8 << 24));
 }
 
 /* ---- MIDI out: what is played on the keys, the arpeggiator and the sequencer, on channel 1 (or MIDI's
@@ -120,6 +159,7 @@ void eng_mout3(uint8_t status, uint8_t d1, uint8_t d2)
 }
 static void mout(int on, int note, int vel)
 {
+    /* A MIDI note number carries whole semitones only. */
     if (note >= 0 && note < 128)
         eng_mout3(on ? 0x90u : 0x80u, (uint8_t)note, (uint8_t)(on ? iclamp(vel, 1, 127) : 0));
 }
@@ -129,30 +169,6 @@ void dsp_init(void)
     int i;
     for (i = 0; i <= SIN_N; i++)
         sin_tab[i] = sin_turns((f32)i / (f32)SIN_N);
-}
-
-/* ---- scales --------------------------------------------------------------------------- */
-static const uint16_t SCALE_MASK[] = {
-    0xFFF,      /* CHROMA */
-    0xAB5,      /* MAJOR   1 0 1 0 1 1 0 1 0 1 0 1 */
-    0x5AD,      /* MINOR   1 0 1 1 0 1 0 1 1 0 1 0 */
-    0x295,      /* PENTA   major pentatonic */
-    0x4A9,      /* MINPENT minor pentatonic */
-    0x4E9,      /* BLUES */
-    0x6AD,      /* DORIAN */
-    0x555,      /* WHOLE */
-};
-
-int scale_snap(int note)
-{
-    uint32_t mask = SCALE_MASK[st.keys[1] < 8 ? st.keys[1] : 0];
-    int root = st.keys[0] % 12, i;
-    for (i = 0; i < 12; i++) {
-        int pc = ((note - i - root) % 12 + 12) % 12;
-        if (mask & (1u << pc))
-            return note - i;
-    }
-    return note;
 }
 
 /* ---- voices --------------------------------------------------------------------------- */
@@ -212,7 +228,7 @@ static void voice_on_part(int note, int part, int seq, int lay, int vel)
     const Blk *b;
     f32 was;
     int i, j, g, inst = PART_INST(part);
-    if (note < 0 || note > 127)
+    if (note == NOTE_NONE)
         return;
     for (i = 0; i < NVOICE && !v; i++)
         if (voices[i].stage && voices[i].gate && voices[i].note == note && voices[i].part == part)
@@ -260,19 +276,19 @@ static void voice_on_part(int note, int part, int seq, int lay, int vel)
     v->seq = (uint8_t)seq;
     v->lay = (uint8_t)lay;
     vel_set(v, vel);
-    v->target = (f32)note;
+    v->target = note_pitch(note);
     if (inst == cur_i) {
-        v->pitch = st.keys[2] ? last_pitch : (f32)note;
-        last_pitch = (f32)note;
+        v->pitch = st.keys[2] ? last_pitch : v->target;
+        last_pitch = v->target;
     } else                                       /* (a glide is from the instrument's own last note) */
-        v->pitch = st.keys[2] && ir[inst].last_pitch > 0.0f ? ir[inst].last_pitch : (f32)note;
-    ir[inst].last_pitch = (f32)note;
-    v->note = (uint8_t)note;
+        v->pitch = st.keys[2] && ir[inst].last_pitch > 0.0f ? ir[inst].last_pitch : v->target;
+    ir[inst].last_pitch = v->target;
+    v->note = (Note)note;
     v->gate = 1;
     v->stage = 1;
     v->age = 0.0f;
     v->stamp = ++stamp_ctr;
-    v->pan = clampf(((f32)note - 64.0f) * (1.0f / 40.0f), -0.45f, 0.45f);
+    v->pan = clampf((v->target - 64.0f) * (1.0f / 40.0f), -0.45f, 0.45f);
     v->r1 = rng_f(&eng_rng);
     v->r2 = rng_f(&eng_rng);
     /* (a closed layer's note starts on the layer's own settings, as it then sounds: an instrument that reads
@@ -283,7 +299,7 @@ static void voice_on_part(int note, int part, int seq, int lay, int vel)
     if (inst == cur_i) {
         note_count++;                            /* (the picture's count: the notes of the instrument it shows) */
         if (!seq) {
-            hand_pitch = (f32)note;
+            hand_pitch = v->target;
             hand_count++;
         }
     }
@@ -324,12 +340,14 @@ static void voices_release_all(void)
 }
 
 /* ---- arpeggiator ---------------------------------------------------------------------- */
-static uint8_t held[16], held_vel[16];
-static uint32_t direct[4];        /* notes sounding from a key without the ARP (route) */
+static Note held[16];
+static uint16_t held_period[16];
+static uint8_t held_vel[16];
+NOTE_SET(direct, NLEV / 2 + 256);    /* a loop's notes plus live input, played without the ARP */
 static int nheld;
 static int arp_i, arp_stepn;
 static f32 arp_acc = 1e9f, arp_off;
-static uint8_t arp_cur[16];
+static Note arp_cur[16];
 static int arp_ncur;
 static int arp_was;
 static const f32 RATE_TICKS[6] = {96.0f, 48.0f, 32.0f, 24.0f, 16.0f, 12.0f};
@@ -347,47 +365,42 @@ static void arp_release(void)
     arp_ncur = 0;
 }
 
-static void arp_play(int note, int vel)
+static void arp_play(int note, int shift, int vel)
 {
+    note = note_from_units(note_units(note) + shift);
+    if (note == NOTE_NONE)
+        return;
     voice_on(note, vel);
     mout(1, note, vel);
     arp_take(note, 1, vel);
-    arp_cur[arp_ncur++] = (uint8_t)note;
+    arp_cur[arp_ncur++] = (Note)note;
 }
 
 static void arp_fire(const InstParams *ip, f32 len)
 {
-    uint8_t s[16], sv[16];
+    int ordered[16];
     int n = nheld, i, j, range = iclamp(ip->arp[2], 1, 4), total, idx = 0, mode = ip->arp[0];
     f32 gate = (f32)ip->arp[3] * 0.01f;
     arp_release();
     if (!n)
         return;
-    for (i = 0; i < n; i++) {
-        s[i] = held[i];
-        sv[i] = held_vel[i];
-    }
+    for (i = 0; i < n; i++)
+        ordered[i] = i;
     if (mode != 5)
         for (i = 1; i < n; i++) {                /* sort ascending */
-            uint8_t x = s[i], xv = sv[i];
-            for (j = i; j > 0 && s[j - 1] > x; j--) {
-                s[j] = s[j - 1];
-                sv[j] = sv[j - 1];
-            }
-            s[j] = x;
-            sv[j] = xv;
+            for (j = i; j > 0 && note_units(held[ordered[j - 1]]) > note_units(held[i]); j--)
+                ordered[j] = ordered[j - 1];
+            ordered[j] = i;
         }
     total = n * range;
     if (mode == 6) {                             /* CHORD: everything held, octave walking */
         int oct = arp_i % range;
         for (i = 0; i < n; i++) {
-            int note = s[i] + 12 * oct;
-            if (note <= 127)
-                arp_play(note, sv[i]);
+            j = ordered[i];
+            arp_play(held[j], oct * held_period[j], held_vel[j]);
         }
         arp_i++;
     } else {
-        int note;
         switch (mode) {
         case 2: idx = total - 1 - (arp_i % total); break;
         case 3: {
@@ -399,9 +412,8 @@ static void arp_fire(const InstParams *ip, f32 len)
         default: idx = arp_i % total; break;
         }
         arp_i++;
-        note = s[idx % n] + 12 * (idx / n);
-        if (note <= 127)
-            arp_play(note, sv[idx % n]);
+        j = ordered[idx % n];
+        arp_play(held[j], (idx / n) * held_period[j], held_vel[j]);
     }
     arp_off = gate >= 0.995f ? 1e9f : len * maxf(0.06f, gate);
 }
@@ -451,11 +463,9 @@ static void arp_tick(const InstParams *ip, f32 dticks)
 static void route(int note, int on, int vel, int from_midi)
 {
     int i;
-    uint32_t bit = 1u << (note & 31);
     /* A note started straight (ARP off) is ended straight, whatever ARP has become since: the ARP turned on
      * while the key was down took its release into the held list, and the voice rang on (#56). */
-    if (!on && ((direct[note >> 5 & 3] & bit) || st.ip[cur_i].arp[0] == 0)) {
-        direct[note >> 5 & 3] &= ~bit;
+    if (!on && (note_remove(&direct, note) || st.ip[cur_i].arp[0] == 0)) {
         voice_off(note);
         if (!from_midi)
             mout(0, note, 0);
@@ -463,8 +473,9 @@ static void route(int note, int on, int vel, int from_midi)
             return;
     }
     if (st.ip[cur_i].arp[0] == 0) {
+        if (!note_add(&direct, note))
+            return;
         voice_on(note, vel);
-        direct[note >> 5 & 3] |= bit;
         if (!from_midi)
             mout(1, note, vel);
         return;
@@ -477,7 +488,8 @@ static void route(int note, int on, int vel, int from_midi)
             }
         if (nheld < 16) {
             held_vel[nheld] = (uint8_t)vel;
-            held[nheld++] = (uint8_t)note;
+            held_period[nheld] = (uint16_t)(from_midi ? PITCH_OCTAVE : scale_register(st.keys[1]));
+            held[nheld++] = (Note)note;
         }
     } else {
         for (i = 0; i < nheld; i++)
@@ -485,6 +497,7 @@ static void route(int note, int on, int vel, int from_midi)
                 for (; i + 1 < nheld; i++) {
                     held[i] = held[i + 1];
                     held_vel[i] = held_vel[i + 1];
+                    held_period[i] = held_period[i + 1];
                 }
                 nheld--;
                 break;
@@ -522,8 +535,10 @@ static int step_bars(void)
 static int step_count(void) { return imin(NSTEP, step_bars() * step_per_bar()); }
 
 /* ---- loop recorder -------------------------------------------------------------------- */
-/* on: bit 0 = on, bit 7 = recorded this pass; part: what it was played on; lay: the layer (0 none); vel: 1..127 */
-typedef struct LEv { uint16_t tick; uint8_t note; uint8_t on; uint8_t part, lay, vel, rsv; } LEv;
+/* on: bit 0 = on, bit 1 = short take, bit 7 = recorded this pass.
+ * The last byte stores the fractional pitch without enlarging the event. */
+typedef struct LEv { uint16_t tick; uint8_t note; uint8_t on; uint8_t part, lay, vel, fraction; } LEv;
+static Note loop_note(const LEv *e) { return (Note)(e->note | (e->fraction << 7)); }
 /* The events are kept in order of tick (a new one goes in after those of its tick), so a block finds the
  * ones it plays by halving instead of reading them all: with 2048 of them, reading every one in every
  * block would cost the sound more than the loop itself. */
@@ -537,21 +552,37 @@ typedef char lev_is_8_bytes[sizeof(LEv) == 8 && sizeof loop_mem == 12 + 8 * NLEV
 #endif
 static volatile uint32_t loop_gen;               /* changes with what is recorded: the loop is saved when it moves */
 static volatile uint32_t loop_full;              /* counts the note-ons a full loop turned away (the UI says so) */
-static uint8_t rec_part[128], rec_lay[128];      /* where each note held in a take went in, for its note-off */
-static uint32_t rec_open[4];                     /* notes whose note-on went in and whose note-off has room kept */
-static int nopen;
+/* Follow the original note-on instead of storing a second copy of its pitch, part and layer.
+ * The flags stay separate from the loop blob, which can be saved while playback changes them. */
+enum { LEV_OPEN = 1u, LEV_HELD = 2u };
+static uint8_t lev_marks[NLEV];
+static int nopen, nloop_held;
+
+static int lev_marked(int before, int note, unsigned mark, int count)
+{
+    int i;
+    for (i = before - 1; i >= 0 && count; i--)
+        if (lev_marks[i] & mark) {
+            if (loop_note(&lev[i]) == note)
+                return i;
+            count--;
+        }
+    return -1;
+}
 
 static f32 take_len, take_left;                 /* a short take (take_fit): its length, what is left of it */
-#define TAKE_TAG 1u                              /* LEv.rsv of a short take's notes, until it is repeated out */
+#define TAKE_TAG 2u                              /* LEv.on bit for a short take's notes */
 static void take_close(void);
 static void rec_forget(void)
 {
     int i;
-    rec_open[0] = rec_open[1] = rec_open[2] = rec_open[3] = 0;
+    if (nopen)
+        for (i = 0; i < nlev; i++)
+            lev_marks[i] &= (uint8_t)~LEV_OPEN;
     nopen = 0;
     if (take_left > 0.0f)                        /* (a short take given up: its notes stay, once, as recorded) */
         for (i = 0; i < nlev; i++)
-            lev[i].rsv = 0;
+            lev[i].on &= (uint8_t)~TAKE_TAG;
     take_len = take_left = 0.0f;
 }
 
@@ -577,8 +608,10 @@ static LEv *lev_insert(uint16_t tick)
         return 0;
     while (i > 0 && lev[i - 1].tick > tick) {
         lev[i] = lev[i - 1];
+        lev_marks[i] = lev_marks[i - 1];
         i--;
     }
+    lev_marks[i] = 0;
     nlev++;
     return &lev[i];
 }
@@ -707,7 +740,6 @@ static f32 lay_gain(int lay)
 }
 static volatile int loop_state = LOOP_EMPTY;
 static volatile f32 loop_pos, loop_len = 768.0f;
-static uint32_t loop_held[4];
 static f32 click_env, click_ph, click_ph2, click_f, click_pe, click_lp, click_amp;
 static f32 sub_l, sub_r;                         /* what is below hearing in the mix, to take off it */
 #define SUB_K (H1_TAU * 18.0f * ISR)             /* 18 Hz */
@@ -814,10 +846,12 @@ static int loop_fresh;                           /* the take about to start repl
 static void loop_release(void)
 {
     int n;
-    for (n = 0; n < 128; n++)
-        if (loop_held[n >> 5] & (1u << (n & 31)))
-            route(n, 0, 0, 0);
-    loop_held[0] = loop_held[1] = loop_held[2] = loop_held[3] = 0;
+    for (n = 0; n < nlev && nloop_held; n++)
+        if (lev_marks[n] & LEV_HELD) {
+            lev_marks[n] &= (uint8_t)~LEV_HELD;
+            nloop_held--;
+            route(loop_note(&lev[n]), 0, 0, 0);
+        }
     for (n = 0; n < NVOICE; n++)                 /* and with LAYERS, the voices it started itself */
         if (voices[n].stage && voices[n].gate && voices[n].seq) {
             voices[n].gate = 0;
@@ -831,7 +865,7 @@ static void loop_play_range(f32 a, f32 b)
     int i;
     for (i = lev_find(a); i < nlev && (f32)lev[i].tick < b; i++) {
         if (!(lev[i].on & 0x80)) {
-            int n = lev[i].note, vel = lev[i].vel ? lev[i].vel : 127;
+            int n = loop_note(&lev[i]), vel = lev[i].vel ? lev[i].vel : 127;
             if (layers()) {                      /* each note on the part it was played on, past the arpeggiator */
                 int part = lev[i].part ? lev[i].part : live_part(), lay = layer_of(lev[i].lay, part);
                 if (lev[i].on & 1) {
@@ -843,12 +877,17 @@ static void loop_play_range(f32 a, f32 b)
                     voice_off_part(n, part, lay);
                     mout(0, n, 0);
                 }
-            } else if (lev[i].on & 1) {
-                loop_held[n >> 5] |= 1u << (n & 31);
-                route(n, 1, vel, 0);
-            } else if (loop_held[n >> 5] & (1u << (n & 31))) {
-                loop_held[n >> 5] &= ~(1u << (n & 31));
-                route(n, 0, 0, 0);
+            } else {
+                int held_at = lev_marked(i, n, LEV_HELD, nloop_held);
+                if ((lev[i].on & 1) && held_at < 0) {
+                    lev_marks[i] |= LEV_HELD;
+                    nloop_held++;
+                    route(n, 1, vel, 0);
+                } else if (!(lev[i].on & 1) && held_at >= 0) {
+                    lev_marks[held_at] &= (uint8_t)~LEV_HELD;
+                    nloop_held--;
+                    route(n, 0, 0, 0);
+                }
             }
         }
     }
@@ -893,10 +932,9 @@ static void loop_record(int note, int on, int vel)
     f32 t = loop_pos, q = Q[st.seq[3] < 3 ? st.seq[3] : 0];
     if (q > 0.0f && arp_recorded())              /* the arpeggiator's notes to its own RATE, not to SNAP's 1/16: its */
         q = RATE_TICKS[st.ip[cur_i].arp[1] < 6 ? st.ip[cur_i].arp[1] : 3];   /* triplets and 1/32s kept (#49) */
-    int part, lay, kept;
+    int part = live_part(), lay = 0, slot = lev_marked(nlev, note, LEV_OPEN, nopen);
+    int kept = slot >= 0;
     LEv *e;
-    note &= 127;
-    kept = (rec_open[note >> 5] >> (note & 31)) & 1;
     if (on) {                                    /* a note-on keeps room for its note-off: none ever goes missing */
         if (kept || nlev + nopen + 2 > NLEV) {
             if (!kept)
@@ -906,13 +944,18 @@ static void loop_record(int note, int on, int vel)
     } else if (!kept && nlev + nopen + 1 > NLEV)
         return;
     if (on) {                                    /* (its note-off goes in where it did, whatever is in hand by then) */
-        part = live_part();
         lay = layers() ? layer_take() : 0;
-        rec_part[note] = (uint8_t)part;
-        rec_lay[note] = (uint8_t)lay;
+    } else if (kept) {
+        part = lev[slot].part;
+        lay = layer_of(lev[slot].lay, part);
     } else {
-        part = rec_part[note] ? rec_part[note] : live_part();
-        lay = layer_of(rec_lay[note], part);     /* (a note-on from an earlier take: its layer may be another's now) */
+        int i;                                  /* a note held from an earlier take */
+        for (i = nlev - 1; i >= 0; i--)
+            if ((lev[i].on & 1u) && loop_note(&lev[i]) == note) {
+                part = lev[i].part ? lev[i].part : part;
+                lay = layer_of(lev[i].lay, part);
+                break;
+            }
     }
     if (on && q > 0.0f) {
         t = (f32)ifloor(t / q + 0.5f) * q;
@@ -920,21 +963,21 @@ static void loop_record(int note, int on, int vel)
             t -= loop_len;
     }
     if (kept) {                                  /* (the room it kept is the room it takes) */
-        rec_open[note >> 5] &= ~(1u << (note & 31));
+        lev_marks[slot] &= (uint8_t)~LEV_OPEN;
         nopen--;
     }
     e = lev_insert((uint16_t)t);
     if (!e)
         return;
     e->tick = (uint16_t)t;
-    e->note = (uint8_t)note;
-    e->on = (uint8_t)((on ? 1 : 0) | 0x80);
+    e->note = (uint8_t)note_semitone(note);
+    e->on = (uint8_t)((on ? 1u : 0u) | 0x80u | (take_left > 0.0f ? TAKE_TAG : 0u));
     e->part = (uint8_t)part;
     e->lay = (uint8_t)lay;
     e->vel = (uint8_t)(on ? iclamp(vel, 1, 127) : 0);
-    e->rsv = take_left > 0.0f ? TAKE_TAG : 0u;
+    e->fraction = (uint8_t)(note >> 7);
     if (on) {
-        rec_open[note >> 5] |= 1u << (note & 31);
+        lev_marks[e - lev] |= LEV_OPEN;
         nopen++;
     }
     loop_gen++;
@@ -958,6 +1001,7 @@ static void loop_extend(f32 want)               /* every event again, a loop's l
             lev[nlev] = lev[i];                  /* (each copy after the last, a loop later: still in order) */
             lev[nlev].tick = (uint16_t)(lev[i].tick + (f32)k * loop_len);
             lev[nlev].on &= 0x7F;
+            lev_marks[nlev] = 0;
             nlev++;
         }
 done:
@@ -984,19 +1028,20 @@ static void loop_record(int note, int on, int vel);
 static void take_close(void)                     /* a short take, its length up: closed, and repeated out */
 {
     int i, k, n, copies = (int)(loop_len / take_len + 0.5f);
-    for (i = 0; i < 128; i++)                    /* (keys still down: their notes end here, in the take) */
-        if (rec_open[i >> 5] >> (i & 31) & 1u)
-            loop_record(i, 0, 0);
+    for (i = nlev - 1; i >= 0 && nopen; i--)       /* keys still down: their notes end here, in the take */
+        if (lev_marks[i] & LEV_OPEN) {
+            loop_record(loop_note(&lev[i]), 0, 0);
+            i = nlev;                           /* the note-off may have shifted the earlier events */
+        }
     n = nlev;
     for (i = 0; i < n; i++) {
         int j;
         LEv e;
-        for (j = 0; j < nlev && lev[j].rsv != TAKE_TAG; j++)
+        for (j = 0; j < nlev && !(lev[j].on & TAKE_TAG); j++)
             ;
         if (j == nlev)
             break;
-        lev[j].rsv = 0;
-        lev[j].on &= 0x7F;                       /* (heard from now on, as a closed take's notes are) */
+        lev[j].on &= 1u;                         /* heard from now on, without the short-take tag */
         e = lev[j];
         for (k = 1; k < copies; k++) {
             f32 t = (f32)e.tick + (f32)k * take_len;
@@ -1043,8 +1088,8 @@ static void loop_stop(void)
  * WRITE on, what is played lands on the nearest step. */
 static volatile int step_playing, step_write, step_cursor, step_at;
 static f32 step_acc, step_off;
-static uint8_t step_snd[NSNOTE], step_sp[NSNOTE], step_sl[NSNOTE];   /* the notes the step holds, the part of each (0:
-                                                                         * through route) and its layer */
+static Note step_snd[NSNOTE];
+static uint8_t step_sp[NSNOTE], step_sl[NSNOTE];   /* the part of each sounding note (0: through route) and its layer */
 static int step_nsnd, step_gesture;
 
 static void step_release(void)
@@ -1066,7 +1111,8 @@ static void step_fire(int i, f32 len)
     step_release();
     for (j = 0; j < NSNOTE; j++)
         if (st.steps[i][j]) {
-            int n = st.steps[i][j] - 1, part = 0, lay = 0, vel = st.step_vel[i][j] ? st.step_vel[i][j] : 127;
+            Note n = step_note_get(i, j);
+            int part = 0, lay = 0, vel = st.step_vel[i][j] ? st.step_vel[i][j] : 127;
             if (layers()) {
                 part = part_ok(st.step_part[i][j]) ? st.step_part[i][j] : live_part();
                 lay = layer_of(st.step_lay[i][j], part);
@@ -1076,7 +1122,7 @@ static void step_fire(int i, f32 len)
                 mout(1, n, vel);
             } else
                 route(n, 1, vel, 0);
-            step_snd[step_nsnd] = (uint8_t)n;
+            step_snd[step_nsnd] = n;
             step_sl[step_nsnd] = (uint8_t)lay;
             step_sp[step_nsnd++] = (uint8_t)part;
         }
@@ -1161,13 +1207,13 @@ static void step_put(int i, int note, int vel)
 {
     int j, part = live_part();
     for (j = 0; j < NSNOTE; j++)
-        if (st.steps[i][j] == note + 1 && (!layers() || st.step_part[i][j] == part)) {
+        if (step_note_get(i, j) == note && (!layers() || st.step_part[i][j] == part)) {
             st.step_vel[i][j] = (uint8_t)iclamp(vel, 1, 127);
             return;
         }
     for (j = 0; j < NSNOTE - 1 && st.steps[i][j]; j++)
         ;
-    st.steps[i][j] = (uint8_t)(note + 1);
+    step_note_set(i, j, (Note)note);
     st.step_part[i][j] = (uint8_t)part;
     st.step_vel[i][j] = (uint8_t)iclamp(vel, 1, 127);
     st.step_lay[i][j] = (uint8_t)(layers() ? layer_take() : 0);
@@ -1176,8 +1222,10 @@ static void step_put(int i, int note, int vel)
 static void step_clear(int i)
 {
     int j;
-    for (j = 0; j < NSNOTE; j++)
-        st.steps[i][j] = st.step_part[i][j] = st.step_vel[i][j] = st.step_lay[i][j] = 0;
+    for (j = 0; j < NSNOTE; j++) {
+        step_note_set(i, j, NOTE_NONE);
+        st.step_part[i][j] = st.step_vel[i][j] = st.step_lay[i][j] = 0;
+    }
 }
 
 /* a note's instrument: the one it was played on, or with none kept, the one in hand */
@@ -1189,14 +1237,16 @@ static void step_clear_inst(int i, int inst)
     int j, k = 0;
     for (j = 0; j < NSNOTE; j++)
         if (st.steps[i][j] && tag_inst(st.step_part[i][j]) != inst) {
-            st.steps[i][k] = st.steps[i][j];
+            step_note_set(i, k, step_note_get(i, j));
             st.step_part[i][k] = st.step_part[i][j];
             st.step_vel[i][k] = st.step_vel[i][j];
             st.step_lay[i][k] = st.step_lay[i][j];
             k++;
         }
-    for (; k < NSNOTE; k++)
-        st.steps[i][k] = st.step_part[i][k] = st.step_vel[i][k] = st.step_lay[i][k] = 0;
+    for (; k < NSNOTE; k++) {
+        step_note_set(i, k, NOTE_NONE);
+        st.step_part[i][k] = st.step_vel[i][k] = st.step_lay[i][k] = 0;
+    }
 }
 
 /* a new chord on a step, or a rest: with LAYERS only the instrument in hand gives up its place there */
@@ -1229,7 +1279,7 @@ static void step_record(int note, int on, int vel)
 }
 
 /* ---- live notes: the latch, then the recorder, then route -------------------------------- */
-static uint32_t latched[4];
+NOTE_SET(latched, 256);
 static int phys_down;
 
 static void eff_note(int note, int on, int vel, int from_midi)
@@ -1272,34 +1322,33 @@ static void eff_note(int note, int on, int vel, int from_midi)
     route(note, on, vel, from_midi);
 }
 
-static uint32_t latched_midi[4];                 /* (which latched notes came in over MIDI: their note-off is not sent) */
+NOTE_SET(latched_midi, 128);                      /* their note-offs are not sent back */
 static void unlatch(void)
 {
-    int n;
-    for (n = 0; n < 128; n++)
-        if (latched[n >> 5] & (1u << (n & 31)))
-            eff_note(n, 0, 0, (int)(latched_midi[n >> 5] >> (n & 31) & 1u));
-    latched[0] = latched[1] = latched[2] = latched[3] = 0;
-    latched_midi[0] = latched_midi[1] = latched_midi[2] = latched_midi[3] = 0;
+    int i;
+    for (i = 0; i < latched.count; i++) {
+        int note = latched.notes[i];
+        eff_note(note, 0, 0, note_find(&latched_midi, note) >= 0);
+    }
+    latched.count = latched_midi.count = 0;
 }
 
 /* MIDI's sustain pedal (MIDI page, PEDAL): while it is down a key let go of goes on sounding, as if it
  * were still held; the pedal up lets them all go. (Before HOLD and the sequencer: a take records what
  * was heard.) */
-static uint32_t sus_keep[4];
+NOTE_SET(sus_keep, 256);
+NOTE_SET(sus_midi, 128);
 static int sus_on;
 static void live_note(int note, int on, int vel, int from_midi);
 static void sustain(int down)
 {
-    int n;
     sus_on = down;
     if (down)
         return;
-    for (n = 0; n < 128; n++)
-        if (sus_keep[n >> 5] & (1u << (n & 31))) {
-            sus_keep[n >> 5] &= ~(1u << (n & 31));
-            live_note(n, 0, 0, 0);
-        }
+    while (sus_keep.count) {
+        int note = sus_keep.notes[--sus_keep.count];
+        live_note(note, 0, 0, note_remove(&sus_midi, note));
+    }
 }
 
 /* KEYS HOLD: OFF, ON (what is played stays until the next), ARP (the same, only while the ARP runs) */
@@ -1307,11 +1356,12 @@ static int hold_on(void) { return st.keys[3] == 1 || (st.keys[3] == 2 && st.ip[c
 
 static void live_note(int note, int on, int vel, int from_midi)
 {
-    uint32_t bit = 1u << (note & 31);
-    if (on)
-        sus_keep[note >> 5 & 3] &= ~bit;
-    else if (sus_on) {
-        sus_keep[note >> 5 & 3] |= bit;
+    if (on) {
+        note_remove(&sus_keep, note);
+        note_remove(&sus_midi, note);
+    } else if (sus_on && note_add(&sus_keep, note)) {
+        if (from_midi)
+            note_add(&sus_midi, note);
         return;
     }
     if (!hold_on()) {
@@ -1322,10 +1372,9 @@ static void live_note(int note, int on, int vel, int from_midi)
         if (phys_down == 0)
             unlatch();                           /* a new gesture replaces what was held */
         phys_down++;
-        if (!(latched[note >> 5] & (1u << (note & 31)))) {
-            latched[note >> 5] |= 1u << (note & 31);
+        if (note_find(&latched, note) < 0 && note_add(&latched, note)) {
             if (from_midi)
-                latched_midi[note >> 5] |= 1u << (note & 31);
+                note_add(&latched_midi, note);
             eff_note(note, 1, vel, from_midi);
         }
     } else if (phys_down > 0)
@@ -1344,8 +1393,7 @@ static void panic(int from_midi)
     step_release();
     step_gesture = 0;
     nheld = 0;
-    direct[0] = direct[1] = direct[2] = direct[3] = 0;
-    sus_keep[0] = sus_keep[1] = sus_keep[2] = sus_keep[3] = 0;
+    direct.count = sus_keep.count = sus_midi.count = 0;
     sus_on = 0;
     arp_release();
     phys_down = 0;
@@ -1370,14 +1418,16 @@ static APART void clear_layer(int lay)
     for (i = 0; i < NSTEP; i++) {
         for (j = k = 0; j < NSNOTE; j++)
             if (st.steps[i][j] && st.step_lay[i][j] != lay) {
-                st.steps[i][k] = st.steps[i][j];
+                step_note_set(i, k, step_note_get(i, j));
                 st.step_part[i][k] = st.step_part[i][j];
                 st.step_vel[i][k] = st.step_vel[i][j];
                 st.step_lay[i][k] = st.step_lay[i][j];
                 k++;
             }
-        for (; k < NSNOTE; k++)
-            st.steps[i][k] = st.step_part[i][k] = st.step_vel[i][k] = st.step_lay[i][k] = 0;
+        for (; k < NSNOTE; k++) {
+            step_note_set(i, k, NOTE_NONE);
+            st.step_part[i][k] = st.step_vel[i][k] = st.step_lay[i][k] = 0;
+        }
     }
     {
         uint8_t *p = (uint8_t *)&st.layer[lay - 1];
@@ -1397,8 +1447,12 @@ static void handle(uint32_t e)
 {
     int type = (int)(e >> 8 & 255u), a = (int)(e & 255u), vel = (int)(e >> 16 & 127u), midi = (int)(e >> 23 & 1u);
     switch (type) {
-    case EV_NOTE_ON: live_note(a & 127, 1, vel ? vel : 127, midi); break;
-    case EV_NOTE_OFF: live_note(a & 127, 0, 0, midi); break;
+    case EV_NOTE_ON:
+    case EV_NOTE_OFF:
+        a |= (int)(e >> 24) << 8;
+        if (a != NOTE_NONE && note_units(a) <= PITCH_MAX)
+            live_note(a, type == EV_NOTE_ON, type == EV_NOTE_ON ? (vel ? vel : 127) : 0, midi);
+        break;
     case EV_PANIC: panic(a & 1); cue_p = 0; break;
     case EV_CUE: cue_start(a); break;
     case EV_SUSTAIN: sustain(a & 1); break;
@@ -2356,8 +2410,6 @@ SMALL void eng_init(uint32_t sample_rate)
         for (k = 0; k < sizeof lrun; k++)
             p[k] = 0;
     }
-    for (i = 0; i < 128; i++)
-        rec_part[i] = rec_lay[i] = 0;
     for (i = 0; i < NLAYER; i++)                 /* (no take is going on) */
         if (st.layer[i].open) {
             layer_snap(&st.layer[i]);
@@ -2376,9 +2428,9 @@ SMALL void eng_init(uint32_t sample_rate)
     nlev = 0;
     rec_forget();
     loop_pos = 0.0f;
-    loop_held[0] = loop_held[1] = loop_held[2] = loop_held[3] = 0;
-    latched[0] = latched[1] = latched[2] = latched[3] = 0;
-    latched_midi[0] = latched_midi[1] = latched_midi[2] = latched_midi[3] = 0;
+    nloop_held = latched.count = latched_midi.count = 0;
+    direct.count = sus_keep.count = sus_midi.count = 0;
+    sus_on = 0;
     phys_down = nheld = arp_ncur = 0;
     arp_acc = 1e9f;
     step_playing = step_write = step_cursor = step_at = 0;
@@ -2400,7 +2452,7 @@ void eng_snapshot(Vis *vis)
         const Voice *v = &voices[i];
         vis->v[i].on = v->stage != 0;
         vis->v[i].gate = v->gate;
-        vis->v[i].note = v->note;
+        vis->v[i].note = (uint8_t)note_semitone(v->note);
         vis->v[i].vel = v->vel;
         vis->v[i].seq = v->seq;
         vis->v[i].serial = v->serial;
@@ -2428,11 +2480,15 @@ void eng_snapshot(Vis *vis)
 uint32_t eng_sounding_lo(void)
 {
     uint32_t m = 0;
-    int i, base = 53 + 12 * st.octave + opt[OPT_TRANS] - TRANS_MID;   /* (TRANSPOSE: still on the key played) */
+    int i, base = 53 + 12 * st.octave + opt[OPT_TRANS] - TRANS_MID;
     for (i = 0; i < NVOICE; i++)
         if (voices[i].stage && voices[i].gate) {
-            int k = (int)voices[i].note - base;
-            if (k >= 0 && k < H1_NKEYS)
+            int note = voices[i].note, k = note - base;
+            if (st.keys[1] >= SCALE_15_EDO) {
+                for (k = 0; k < H1_NKEYS; k++)
+                    if (!(m & (1u << k)) && panel_note(k) == note)
+                        m |= 1u << k;
+            } else if (k >= 0 && k < H1_NKEYS)
                 m |= 1u << k;
         }
     return m;
@@ -2474,19 +2530,22 @@ static void put16(uint8_t *d, uint32_t v) { d[0] = (uint8_t)v; d[1] = (uint8_t)(
 static uint32_t get16(const uint8_t *b) { return (uint32_t)b[0] | (uint32_t)b[1] << 8; }
 
 /* The loop as it is saved: the header, then the events as they lie in RAM, so no copy of 16 KB is kept for
- * it. An event's bytes are tick (little-endian), note, on, part, layer, velocity, 0; bit 7 of on (played
- * this pass) is left as it is, since eng_loop_load masks it.
+ * it. An event's bytes are tick (little-endian), MIDI note, on, part, layer, velocity, fraction.
+ * The loader masks on's transient flags. A zero fraction keeps the original playback pitch.
  * Main loop only. The events change only while a take records; bit 7 of on may still drop at the next
  * round after one, which a load ignores. */
 const uint8_t *eng_loop_blob(uint32_t *size)
 {
-    int ne = nlev, i;
+    int ne = nlev, i, version = 2;
     uint8_t *h = loop_mem.head;
-    for (i = 0; i < ne; i++)                     /* a layer let go since is no layer (as it plays already) */
+    for (i = 0; i < ne; i++) {
+        if (lev[i].fraction)
+            version = 4;
         lev[i].lay = (uint8_t)layer_of(lev[i].lay, lev[i].part);
+    }
     put16(h, LOOP_MAGIC & 0xFFFFu);
     put16(h + 2, LOOP_MAGIC >> 16);
-    h[4] = 2;                                    /* the version: 2 since parts are counted (PART), 1 before */
+    h[4] = (uint8_t)version;                      /* 4 stores fractional pitch; 3 held quarter tones in note */
     h[5] = 0;
     put16(h + 6, (uint32_t)ne);
     put16(h + 8, (uint32_t)loop_len);
@@ -2500,7 +2559,7 @@ const uint8_t *eng_loop_blob(uint32_t *size)
 int eng_loop_load(const uint8_t *b, uint32_t n)
 {
     uint32_t ne, len, i, k = 0;
-    if (!b || n < LOOP_HEAD || get16(b) != (LOOP_MAGIC & 0xFFFFu) || get16(b + 2) != (LOOP_MAGIC >> 16) || b[4] < 1 || b[4] > 2)
+    if (!b || n < LOOP_HEAD || get16(b) != (LOOP_MAGIC & 0xFFFFu) || get16(b + 2) != (LOOP_MAGIC >> 16) || b[4] < 1 || b[4] > 4)
         return -1;
     ne = get16(b + 6);
     len = get16(b + 8);
@@ -2510,14 +2569,16 @@ int eng_loop_load(const uint8_t *b, uint32_t n)
     for (i = 0; i < ne; i++) {
         const uint8_t *e = b + LOOP_HEAD + i * 8u;
         uint32_t tick = get16(e);
-        if (tick >= len)
+        int note = note_semitone(e[2]);
+        int fraction = b[4] == 4 ? e[7] : b[4] == 3 && (e[2] & 128u) ? 128 : 0;
+        if (tick >= len || (note == 127 && fraction))
             continue;
         {                                        /* in order of tick: 0.2.2 and 0.3.0's first saves kept them as played */
             LEv *d;
             nlev = (int)k;
             d = lev_insert((uint16_t)tick);
             d->tick = (uint16_t)tick;
-            d->note = e[2] & 127u;
+            d->note = (uint8_t)note;
             d->on = e[3] & 1u;
             d->part = b[4] == 1 ? PART_V8(e[4]) : part_ok(e[4]) ? e[4] : 0u;
             if (d->part && e[5] >= 1 && e[5] <= NLAYER && !st.layer[e[5] - 1].part) {
@@ -2526,7 +2587,7 @@ int eng_loop_load(const uint8_t *b, uint32_t n)
             }
             d->lay = (uint8_t)layer_of(e[5], d->part);
             d->vel = e[6] & 127u;
-            d->rsv = 0;
+            d->fraction = (uint8_t)fraction;
         }
         k++;
     }

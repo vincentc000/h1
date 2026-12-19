@@ -95,7 +95,7 @@ static void tilt_block(const Blk *b)
 
 static void tilt_note(Voice *v, const Blk *b)
 {
-    int type = v->note % 12, i;
+    int type = note_semitone(v->note) % 12, i;
     (void)b;
     if (!v->u[0]) v->u[0] = 0x91E4C0DEu + v->idx * 977u;
     v->s[8] = (f32)type;
@@ -120,12 +120,13 @@ static void tilt_note(Voice *v, const Blk *b)
 
 static void tilt_render(Voice *v, const Blk *b, f32 *out, int n)
 {
-    int type = (int)v->s[8], i;
+    int note = note_semitone(v->note), type = (int)v->s[8], i;
     const Drum *d = &DRUMS[type >= 0 && type < NDRUM ? type : 0];
     const Kit *k = &KITS[K.algo];
     Svf fn;
-    f32 oct = ((f32)v->note - 60.0f - (f32)type) * (1.0f / 12.0f);     /* which octave it was played in */
-    f32 semis = K.tune + oct * (k->root > 0.0f ? 12.0f : 5.0f) + b->bend + (K.algo == 5 ? (v->r1 - 0.5f) * 14.0f : 0.0f);
+    f32 oct = (f32)(note - 60 - type) * (1.0f / 12.0f);     /* which octave it was played in */
+    f32 semis = K.tune + oct * (k->root > 0.0f ? 12.0f : 5.0f) + (v->target - (f32)note) + b->bend
+              + (K.algo == 5 ? (v->r1 - 0.5f) * 14.0f : 0.0f);
     f32 f0 = (k->root > 0.0f ? k->root * exp2fx((f32)d->deg * (1.0f / 12.0f)) : d->f0 * k->pitch) * exp2fx(semis * (1.0f / 12.0f));
     f32 dec = K.dec * k->dec;
     f32 sweep = d->sweep * k->sweep * (0.35f + 1.3f * K.bounce) * (f32)k->updown;

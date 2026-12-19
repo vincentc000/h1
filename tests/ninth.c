@@ -176,7 +176,7 @@ int main(void)
     tap(H1_BTN_PLAY);
     go(100);
     p = (const uint8_t *)h1_state(&size);
-    CHECK(size == sizeof(H1State), "the state is version 9's size");
+    CHECK(size == sizeof(H1State), "the state is the current version's size");
     memcpy(blob, p, size);
     p = (const uint8_t *)h1_loop(&lsize);
     memcpy(lblob, p, lsize);
@@ -202,8 +202,10 @@ int main(void)
     h1_midi(0xB0, 21, 0);
     to(11, 4);
     h1_midi(0xB0, 22, 0);
-    memcpy(blob, h1_state(&size), size);
-    CHECK(size == 3344u, "a version 9 state is 3344 bytes");
+    p = h1_state(&size);
+    memcpy(blob, p, H1_VERSION_9_SIZE);
+    size = H1_VERSION_9_SIZE;
+    ((H1State *)(void *)blob)->version = 9;
     ((H1State *)(void *)blob)->ninst = 12;
     h1_init(44100);
     CHECK(h1_state_load(blob, size) == 0, "it loads");

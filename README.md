@@ -226,7 +226,14 @@ held, and a small dot outside the ring shows where the knob is.
 On the SEQ page or while writing steps (or always, with LEDS on the SETUP page set to SEQ), the sixteen white keys light as the pattern, left to right: lit where
 there are notes, with the playing step flipped. Up to sixteen steps each key is a step, up to
 thirty-two each key is two. A step holds up to eight notes. With LEDS set to SCALE, the keys in the
-KEYS page's scale are lit instead (the roots, on CHROM), a played one goes dark, and the steps stay off the keys.
+KEYS page's scale are lit instead (the roots on CHROM and the microtonal layouts), a played one goes dark, and the steps stay off the keys.
+
+On the KEYS page, **SCALE** offers [35 additional tunings and modes](docs/TUNINGS.md), including
+**24-EDO**, which divides the octave into steps of 50 cents. In the new layouts, adjacent physical
+keys play successive degrees, starting at **ROOT** in the middle register. **OCT −** and **OCT +**
+shift the register. For tunings with more than 27 degrees, they move the keyboard window 27 degrees
+at a time. Recorded notes in the loop and the step sequencer retain their pitches when SCALE or ROOT
+changes. USB MIDI out and the `.mid` loop export carry the whole-semitone notes and omit fractional pitches.
 
 **The PLAY page** (SELECT on past SETUP) is for playing out. Each setting starts as before.
 

@@ -24,6 +24,22 @@
 #endif
 
 /* ---- voices --------------------------------------------------------------------------- */
+/* Whole semitones still have their MIDI number as the ID. The higher bits hold
+ * the fractional part in units of 1/256 semitone (about 0.39 cents). */
+typedef uint16_t Note;
+enum { PITCH_UNIT = 256, PITCH_OCTAVE = 12 * PITCH_UNIT, PITCH_MAX = 127 * PITCH_UNIT, NOTE_NONE = 65535 };
+static inline int note_semitone(int note) { return note & 127; }
+static inline int note_units(int note) { return note_semitone(note) * PITCH_UNIT + (note >> 7); }
+static inline f32 note_pitch(int note) { return (f32)note_units(note) * (1.0f / PITCH_UNIT); }
+static inline Note note_from_units(int pitch)
+{
+    return pitch < 0 || pitch > PITCH_MAX ? NOTE_NONE : (Note)((pitch >> 8) | ((pitch & 255) << 7));
+}
+static inline Note note_from_quarters(int note)
+{
+    return (Note)((note & 127) | ((note & 128) << 7));   /* v3 loops and the first 24-EDO prototype */
+}
+
 typedef struct SmpR {            /* where a voice is in a recording (smp.h) */
     uint32_t frac;               /* how far between two stored samples, in 1/65536 */
     uint32_t idx;                /* the next stored sample to take up */
@@ -33,7 +49,7 @@ typedef struct SmpR {            /* where a voice is in a recording (smp.h) */
 typedef struct Voice {
     uint8_t stage;               /* 0 off, 1 attack, 2 decay, 3 sustain, 4 release */
     uint8_t gate;
-    uint8_t note;
+    Note note;                   /* note ID, including its fractional pitch */
     uint8_t idx;
     uint8_t part;                /* the instrument and algorithm it sounds with (PART), 0 = never used */
     uint8_t seq;                 /* 1: the sequencer started it (LAYERS), and the sequencer lets it go */
@@ -75,7 +91,7 @@ typedef struct InstParams {
 #define IP_CUT 0
 
 #define H1_MAGIC 0x31483148u     /* "H1H1" */
-#define H1_VERSION 9u
+#define H1_VERSION 10u
 /* Version 9 has room for NSLOT instruments of NALGO algorithms, and says in ninst how many it was saved
  * with: the slots from there on are taken as new when it is loaded, so instruments can be added without a
  * new version. Versions 4, 5, 6 and 8 are of fourteen instruments of eight algorithms (H1Old, below: only
@@ -92,6 +108,7 @@ typedef struct InstParams {
 #define H1_VERSION_5_SIZE ((offsetof(H1Old, steps) + NSTEP * H1_OLD_SNOTE * 2u + 3u) & ~3u)
 #define H1_VERSION_6_SIZE ((offsetof(H1Old, step_vel) + 3u) & ~3u)
 #define H1_VERSION_8_SIZE sizeof(H1Old)
+#define H1_VERSION_9_SIZE 3344u
 
 /* A recorded layer: what was played in one take on one part (an instrument and its algorithm), and that
  * part's settings as they stood when the take ended: its four knobs, ENV and LFO. While the take is
@@ -150,13 +167,18 @@ typedef struct H1State {
     uint8_t ink[NSLOT][3];
     uint8_t ninst;               /* the instruments it was saved with */
     uint8_t rsv[4];
-    uint8_t steps[NSTEP][NSNOTE];       /* the step pattern: up to eight notes a step, note + 1, 0 = none */
+    uint8_t steps[NSTEP][NSNOTE];       /* MIDI note + 1, with the low bit of its fraction in bit 7, 0 = none */
     uint8_t step_part[NSTEP][NSNOTE];   /* the part each of those notes was played on (PART), 0 = none kept */
     uint8_t knob[NSLOT][NALGO][4];      /* 0..100: the four live modulations of the home screen, each algorithm its own */
     uint8_t step_vel[NSTEP][NSNOTE];    /* each step note's velocity, 0 = 127 (version 8) */
     uint8_t step_lay[NSTEP][NSNOTE];    /* each step note's layer, 0 = none (it follows its part as it is now) */
     Layer layer[NLAYER];
+    uint8_t padding[3];                /* v9 ended on a four-byte boundary */
+    uint8_t step_fraction[NSTEP][7];    /* eight seven-bit values in each row, MSBs of the eight note fractions */
 } H1State;
+
+Note step_note_get(int step, int slot);
+void step_note_set(int step, int slot, Note note);  /* NOTE_NONE clears the slot */
 
 /* the four home knobs of an instrument's algorithm, and of the algorithm it is on */
 #define KNOBS(inst, algo) (st.knob[inst][(uint32_t)(algo) < NALGO ? (uint32_t)(algo) : 0u])
@@ -364,8 +386,19 @@ extern Voice voices[NVOICE];
 extern f32 ks_line[NVOICE][2][KS_LEN];
 extern uint32_t eng_rng;
 
-/* scale helper shared by UI and engine */
-int scale_snap(int note);
+/* SCALE menu order, shared by the UI and the tuning table. */
+enum {
+    SCALE_CHROM, SCALE_MAJOR, SCALE_MINOR, SCALE_PENTA, SCALE_MPENT, SCALE_BLUES, SCALE_DORIAN, SCALE_WHOLE,
+    SCALE_15_EDO, SCALE_17_EDO, SCALE_19_EDO, SCALE_22_EDO, SCALE_24_EDO, SCALE_31_EDO,
+    SCALE_RAST, SCALE_SUZNAK, SCALE_HIJAZ, SCALE_BAYATI, SCALE_CHOURI, SCALE_SABA, SCALE_HOUZAM,
+    SCALE_USSAK, SCALE_SHUR, SCALE_TODI, SCALE_DARBARI, SCALE_SLENDRO, SCALE_PELOG,
+    SCALE_PYTH, SCALE_MESO, SCALE_WERCK3, SCALE_JUST, SCALE_JMIN, SCALE_JCHR, SCALE_JPENT, SCALE_JMPENT, SCALE_HARM,
+    SCALE_PARTCH, SCALE_WTP, SCALE_ALBION, SCALE_WORLDS, SCALE_REVEL, SCALE_ALPHA, SCALE_BP13, SCALE_COUNT
+};
+extern const char *const scale_names[SCALE_COUNT];
+Note panel_note(int key);
+uint32_t scale_key_lights(void);
+int scale_register(int scale);
 
 /* ui.c */
 void ui_init(void);

@@ -75,7 +75,7 @@ static void plunk_block(const Blk *b)
 
 static void plunk_note(Voice *v, const Blk *b)
 {
-    int type = v->note % 12, kit = K.algo < NKIT ? K.algo : (K.algo == 5 ? 0 : 1);
+    int type = note_semitone(v->note) % 12, kit = K.algo < NKIT ? K.algo : (K.algo == 5 ? 0 : 1);
     const Slot *sl = &KITS[kit][type];
     uint32_t zone = sl->zone;
     f32 semis = (f32)sl->semis5 * 0.2f;
@@ -106,9 +106,10 @@ static void plunk_render(Voice *v, const Blk *b, f32 *out, int n)
 {
     const PlunkZone *z = &plunk_zones[v->q[3] < VZ_N ? v->q[3] : 0];
     const uint8_t *d = plunk_data + z->off;
-    int type = v->note % 12, i;
-    f32 oct = ((f32)v->note - 60.0f - (f32)type) * (1.0f / 12.0f);
-    f32 semis = v->s[5] + K.tune + oct * (K.algo == 4 ? 12.0f : 5.0f) + b->bend + K.wow * K.wind * 0.35f
+    int note = note_semitone(v->note), type = note % 12, i;
+    f32 oct = (f32)(note - 60 - type) * (1.0f / 12.0f);
+    f32 semis = v->s[5] + K.tune + oct * (K.algo == 4 ? 12.0f : 5.0f) + (v->target - (f32)note)
+              + b->bend + K.wow * K.wind * 0.35f
               + (K.algo == 5 ? -12.0f + 0.25f * K.wow : (K.algo == 6 ? 14.0f : 0.0f));
     f32 ratio = exp2fx(clampf(semis * (1.0f / 12.0f), -4.0f, 3.0f));
     uint32_t inc = (uint32_t)(ratio * (f32)z->rate * b->isr * 65536.0f), frac = v->u[1] & 0xFFFFu, idx = v->q[0];

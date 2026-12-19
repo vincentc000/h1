@@ -61,10 +61,16 @@ def read(raw):
     blob = b"".join(chunks[i] for i in sorted(chunks))
     if len(blob) != size or zlib.crc32(blob) != crc:
         raise ValueError(f"damaged: {len(blob)} of {size} bytes, CRC {zlib.crc32(blob):08X} against {crc:08X}")
-    if struct.unpack("<HH", blob[:4]) != (LOOP_MAGIC & 0xFFFF, LOOP_MAGIC >> 16) or blob[4] not in (1, 2):
+    if struct.unpack("<HH", blob[:4]) != (LOOP_MAGIC & 0xFFFF, LOOP_MAGIC >> 16) or blob[4] not in (1, 2, 3, 4):
         raise ValueError("not an h1 loop")
+    version = blob[4]
     nev, loop_len = struct.unpack("<HH", blob[6:10])
-    events = [struct.unpack("<HBBBBBB", blob[12 + 8 * i:20 + 8 * i]) for i in range(nev)]
+    events = []
+    for i in range(nev):
+        tick, note, on, part, lay, vel, fraction = struct.unpack_from("<HBBBBBB", blob, 12 + 8 * i)
+        if version < 4:
+            fraction = note & 128 if version == 3 else 0
+        events.append((tick, note & 127, on, part, lay, vel, fraction))
     return meta, loop_len, events
 
 
@@ -104,7 +110,9 @@ def to_mid(meta, loop_len, events):
     head = [(0, [0xFF, 0x51, 3, us >> 16 & 255, us >> 8 & 255, us & 255]),
             (0, [0xFF, 0x58, 4, num, {4: 2, 8: 3}[den], 24, 8])]
     groups = {}
-    for tick, note, on, part, lay, vel, _ in events:
+    for tick, note, on, part, lay, vel, fraction in events:
+        if fraction:                             # microtonal notes need per-note tuning
+            continue
         groups.setdefault(lay if lay else -part, []).append((tick, note, on & 1, vel))
     tracks = [track(head + [(loop_len, [0xFF, 0x06, 3] + list(b"END"))], "h1 loop")]   # (a marker where it goes round)
     for ch, (key, evs) in enumerate(sorted(groups.items())):
@@ -164,6 +172,9 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     meta, loop_len, events = read(open(sys.argv[1], "rb").read())
+    omitted = sum(1 for _, _, on, _, _, _, fraction in events if fraction and on & 1)
+    if omitted:
+        print(f"h1 loop: omitted {omitted} microtonal notes from MIDI", file=sys.stderr)
     mid = to_mid(meta, loop_len, events)
     out = sys.argv[2] if len(sys.argv) > 2 else sys.argv[1].rsplit(".", 1)[0] + ".mid"
     open(out, "wb").write(mid)

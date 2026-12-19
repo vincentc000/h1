@@ -10,7 +10,7 @@
 
 #define H1_W 240
 #define H1_H 240
-#define H1_NKEYS 27              /* F3 .. G5 */
+#define H1_NKEYS 27              /* physical keys, F3 .. G5 in CHROM */
 
 /* the panel, in fm1-base's order (plat.h B_* and EN_*) so the device port is a pass-through */
 enum { H1_BTN_FX, H1_BTN_SEL, H1_BTN_ENV, H1_BTN_LFO, H1_BTN_EDIT, H1_BTN_GLO, H1_BTN_HOME, H1_BTN_SAVE,
@@ -20,14 +20,15 @@ enum { H1_ENC_SELECT, H1_ENC_ALGO, H1_ENC_PRESET, H1_ENC_K1, H1_ENC_K2, H1_ENC_K
 void h1_init(uint32_t sample_rate);
 
 /* main loop side */
-void h1_key(int key, int down);                  /* key 0 = F3 */
+void h1_key(int key, int down);                  /* physical key 0 is the leftmost */
 void h1_button(int btn, int down);
 void h1_encoder(int enc, int detents);           /* + = clockwise */
 void h1_midi(uint8_t status, uint8_t d1, uint8_t d2);   /* MIDI in: notes with their velocity, CC 20-23 the
                                                   * knobs, CC 123 all notes off */
 /* MIDI out: fn is called with each message h1 sends, on channel 1: the notes played on the keys, by the
  * arpeggiator and by the sequencer (note-on with its velocity, note-off), CC 20-23 as the four home knobs
- * turn, and CC 123 on a hush. Never what came in over MIDI. The notes are sent from inside h1_render, the
+ * turn, and CC 123 on a hush. Notes with fractional pitches and incoming MIDI notes are omitted.
+ * The notes are sent from inside h1_render, the
  * knobs from h1_encoder (the main loop): fn must be safe from both. NULL: nothing is sent (the default). */
 void h1_midi_out(void (*fn)(uint8_t status, uint8_t d1, uint8_t d2));
 void h1_master(int level);                       /* where the volume knob stands, 0..1000, every frame. The
@@ -108,7 +109,7 @@ void h1_loop_saved(void);
 /* The song (0.3.3): the sequencer's settings, the steps and the layers, as a blob to save right after the loop's
  * in the same record, so they keep while the loop plays (the state waits for silence). h1_loop_load takes the two
  * together and the loop's alone; dirty() moves with the song too, and h1_song is called with h1_loop for a save. */
-#define H1_SONG_MAX 2352u
+#define H1_SONG_MAX 2800u
 const void *h1_song(uint32_t *size);
 uint32_t h1_loop_gen(void);                     /* moves whenever what is recorded changes */
 int h1_loop_room(void);                          /* notes that still fit in the loop (0: full) */

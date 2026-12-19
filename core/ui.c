@@ -31,7 +31,6 @@ static const char *const O_SHAPE[] = {"SINE", "TRI", "RAMP", "SQR", "STEP", "DRI
 static const char *const O_TARGET[] = {"PITCH", "K1", "K2", "K3", "K4", "LEVEL", "PAN"};
 static const char *const O_TIME[] = {"1/32", "1/16", "1/8T", "1/8", "3/16", "1/4", "3/8", "1/2"};
 static const char *const O_ROOT[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-static const char *const O_SCALE[] = {"CHROM", "MAJOR", "MINOR", "PENTA", "MPENT", "BLUES", "DORIAN", "WHOLE"};
 static const char *const O_ONOFF[] = {"OFF", "ON"};
 static const char *const O_BARS[] = {"1", "2", "4", "8", "16", "32", "64", "128"};
 static const char *const O_QUANT[] = {"FREE", "1/16", "1/8"};
@@ -54,7 +53,7 @@ const PageDef pages[NPAGE] = {
     {"HOME", {{0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0}}},
     {"FX", {{"ECHO", PK_PCT, 100, 0, 0, 0}, {"TIME", PK_ENUM, 7, 0, 0, O_TIME},
             {"SPACE", PK_PCT, 100, 0, 0, 0}, {"TONE", PK_PCT, 100, 0, -50, 0}}},
-    {"KEYS", {{"ROOT", PK_ENUM, 11, 0, 0, O_ROOT}, {"SCALE", PK_ENUM, 7, 0, 0, O_SCALE},
+    {"KEYS", {{"ROOT", PK_ENUM, 11, 0, 0, O_ROOT}, {"SCALE", PK_ENUM, SCALE_COUNT - 1, 0, 0, scale_names},
               {"GLIDE", PK_PCT, 100, 0, 0, 0}, {"HOLD", PK_ENUM, 2, 0, 0, O_HOLD}}},
     {"ENV", {{"ATTACK", PK_PCT, 100, 0, 0, 0}, {"DECAY", PK_PCT, 100, 0, 0, 0},
              {"SUSTAIN", PK_PCT, 100, 0, 0, 0}, {"RELEASE", PK_PCT, 100, 0, 0, 0}}},
@@ -145,7 +144,7 @@ static SeqInfo seq;                              /* the sequencer, as of this fr
 static int seq_write_was;
 static int layer_rec_was, layers_n;              /* a take going into a layer, and how many layers there are */
 static uint32_t enc_ms[H1_NENC];
-static uint8_t key_note[H1_NKEYS];
+static Note key_note[H1_NKEYS];
 static uint8_t key_down[H1_NKEYS];
 static uint32_t btn_held;
 static uint32_t btn_ms[H1_NBTN];
@@ -534,16 +533,18 @@ SMALL void h1_key(int key, int down)
     if ((down || !key_down[key]) && layview_key(key, down))
         return;
     if (down) {
-        int note = scale_snap(53 + key + 12 * st.octave) + opt[OPT_TRANS] - TRANS_MID;
+        Note note;
         if (key_down[key])
             return;
-        note = iclamp(note, 0, 127);
+        note = panel_note(key);
+        if (note == NOTE_NONE)
+            return;
         key_down[key] = 1;
-        key_note[key] = (uint8_t)note;
+        key_note[key] = note;
         eng_post_note(1, note, KEYVEL[opt[OPT_KEYVEL]], 0);   /* (PLAY's KEY VEL: 127 unless set) */
     } else if (key_down[key]) {
         key_down[key] = 0;
-        eng_post(EV_NOTE_OFF, key_note[key]);
+        eng_post_note(0, key_note[key], 0, 0);
     }
 }
 
@@ -1409,14 +1410,15 @@ static void draw_page(void)
         f32 tgt = p->max > p->min ? (f32)(v - p->min) / (f32)(p->max - p->min) : 0.0f;
         spring(&col_v[i], &col_vv[i], tgt, 26.0f, vis.dt);
         g_dim(a);
-        if (p->kind == PK_ENUM) {                /* one dash per option, the chosen one wide */
+        if (p->kind == PK_ENUM) {
             int n = p->max + 1;
             f32 gap = n > 1 ? h / (f32)(n - 1) : 0.0f, sel = bot - col_v[i] * h;
-            if (n > 9) gap = h / (f32)(n - 1);
-            for (j = 0; j < n; j++) {
+            int step = n > 24 ? (n + 23) / 24 : 1;
+            for (j = 0; j < n - 1; j += step) {
                 f32 y = bot - (f32)j * gap;
                 g_line(cx - 5.0f, y, cx + 5.0f, y, 2.0f, 0.4f);
             }
+            g_line(cx - 5.0f, top, cx + 5.0f, top, 2.0f, 0.4f);
             g_line(cx - 15.0f, sel, cx + 15.0f, sel, 5.0f, 1.0f);
         } else {                                 /* a column that fills */
             f32 y = bot - col_v[i] * h;
@@ -1522,6 +1524,7 @@ void ui_frame(uint32_t now_ms)
 
 SMALL void ui_init(void)
 {
+    int i;
     vis.fresh = 1;
     vis.algo = vis.algo_prev = st.ip[st.inst].algo;
     vis.algo_t = 1.0f;
@@ -1531,6 +1534,8 @@ SMALL void ui_init(void)
     pal_key[4] = 0;
     dirty = 0;                                   /* what is in RAM is what was loaded: nothing to save */
     btn_held = 0;                                /* (and no button is down) */
+    for (i = 0; i < H1_NKEYS; i++)
+        key_down[i] = 0;
     ring_kind = 0;
     lv_play = lv_defer = 0;
     lv_key = -1;
@@ -1679,15 +1684,8 @@ uint32_t h1_key_leds(void)
         return layview_leds();
     if ((page == PG_SEQ || seq.write || opt[OPT_LEDS] == 1) && eng_seq_leds(&m, page == PG_SEQ, fractf(tsec * 2.2f) < 0.6f))
         return m;
-    if (opt[OPT_LEDS] == 2) {                    /* LEDS SCALE (0.4.0): the keys in the scale lit, a played one dark */
-        int k, n;
-        for (m = 0, k = 0; k < H1_NKEYS; k++) {
-            n = 53 + k + 12 * st.octave;
-            if (st.keys[1] ? scale_snap(n) == n : n % 12 == st.keys[0] % 12)
-                m |= 1u << k;                    /* (CHROM: every key is in it, so the roots alone) */
-        }
-        return m ^ eng_sounding_lo();
-    }
+    if (opt[OPT_LEDS] == 2)                      /* LEDS SCALE: guide lights, XOR the played keys */
+        return scale_key_lights() ^ eng_sounding_lo();
     return eng_sounding_lo();
 }
 

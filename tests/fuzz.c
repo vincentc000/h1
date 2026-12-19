@@ -356,7 +356,7 @@ static void part_state(int rounds)
                 ln = H1_LOOP_MAX + 4u;
             for (j = 0; j < ln; j++)
                 lp[3 + j] = (uint8_t)rnd();
-            lp[3] = 'H'; lp[4] = '1'; lp[5] = 'L'; lp[6] = 'P'; lp[7] = 1;
+            lp[3] = 'H'; lp[4] = '1'; lp[5] = 'L'; lp[6] = 'P'; lp[7] = (uint8_t)(1 + below(4));
             if (below(4)) {                                  /* a count that fits, a length in range (mostly) */
                 uint32_t ne = (ln - 12u) / 8u, len = 24u + (uint32_t)below(3840 - 24 + 1);
                 lp[9] = (uint8_t)ne; lp[10] = (uint8_t)(ne >> 8);
@@ -410,10 +410,8 @@ static void part_panel(int steps)
             if (na > H1_LOOP_MAX)
                 die("a saved loop longer than its room", (int)na, 0, 0, 0);
             memcpy(a + 1, p, na);
-            for (n = 12; n + 8 <= (int)na; n += 8) {        /* (bit 7 of on: played this pass, not saved; */
-                a[1 + n + 3] &= 1;                           /* rsv: a short take's tag, only while it is */
-                a[1 + n + 7] = 0;                            /* taken, and a loop is saved only after) */
-            }
+            for (n = 12; n + 8 <= (int)na; n += 8)
+                a[1 + n + 3] &= 1;                          /* drop transient flags, keeping the fractional pitch */
             if (na) {
                 if (h1_loop_load(a + 1, na) != 0)
                     die("a loop it saved itself was refused", (int)na, 0, 0, 0);

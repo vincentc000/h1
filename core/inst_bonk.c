@@ -77,7 +77,7 @@ static void bonk_block(const Blk *b)
 
 static void bonk_note(Voice *v, const Blk *b)
 {
-    int type = v->note % 12, i;
+    int type = note_semitone(v->note) % 12, i;
     (void)b;
     if (!v->u[0]) v->u[0] = 0xB0A7C0DEu + v->idx * 977u;
     v->s[8] = (f32)type;
@@ -97,12 +97,13 @@ static void bonk_note(Voice *v, const Blk *b)
 
 static void bonk_render(Voice *v, const Blk *b, f32 *out, int n)
 {
-    int type = (int)v->s[8], i, j;
+    int note = note_semitone(v->note), type = (int)v->s[8], i, j;
     const Drum *d = &DRUMS[type >= 0 && type < NDRUM ? type : 0];
     const Kit *k = &KITS[K.algo];
     Svf fn, fm;
-    f32 oct = ((f32)v->note - 60.0f - (f32)type) * (1.0f / 12.0f);     /* which octave it was played in */
-    f32 semis = K.tune + oct * 5.0f + b->bend + (K.algo == 7 ? (v->r1 - 0.5f) * 9.0f : 0.0f);
+    f32 oct = (f32)(note - 60 - type) * (1.0f / 12.0f);     /* which octave it was played in */
+    f32 semis = K.tune + oct * 5.0f + (v->target - (f32)note) + b->bend
+              + (K.algo == 7 ? (v->r1 - 0.5f) * 9.0f : 0.0f);
     f32 ratio = k->pitch * exp2fx(semis * (1.0f / 12.0f));
     f32 dec = K.dec * k->dec * (type == KICK && K.algo == 0 ? 1.5f : 1.0f);
     f32 f0 = d->f0 * ratio, sweep = d->sweep * k->sweep * (0.35f + 1.3f * K.punch) * (f32)k->updown;
